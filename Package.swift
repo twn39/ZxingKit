@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "ZxingKit",
     platforms: [
-        .macOS(.v13), .iOS(.v14)
+        .macOS(.v15), .iOS(.v18)
     ],
     products: [
         .library(

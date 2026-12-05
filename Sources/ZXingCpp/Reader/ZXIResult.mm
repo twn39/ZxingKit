@@ -9,9 +9,10 @@
               format:(ZXIFormat)format
                bytes:(NSData *)bytes
             position:(ZXIPosition *)position
-         orientation:(NSInteger)orientation
+            rotation:(NSInteger)rotation
              ecLevel:(NSString *)ecLevel
  symbologyIdentifier:(NSString *)symbologyIdentifier
+               extra:(NSDictionary<NSString *, id> *)extra
         sequenceSize:(NSInteger)sequenceSize
        sequenceIndex:(NSInteger)sequenceIndex
           sequenceId:(NSString *)sequenceId
@@ -24,9 +25,10 @@
     self.format = format;
     self.bytes = bytes;
     self.position = position;
-    self.orientation = orientation;
+    self.rotation = rotation;
     self.ecLevel = ecLevel;
     self.symbologyIdentifier = symbologyIdentifier;
+    self.extra = extra;
     self.sequenceSize = sequenceSize;
     self.sequenceIndex = sequenceIndex;
     self.sequenceId = sequenceId;
@@ -35,6 +37,14 @@
     self.gtin = gtin;
     self.hasValidPosition = hasValidPosition;
     return self;
+}
+
+- (NSInteger)orientation {
+    return self.rotation;
+}
+
+- (void)setOrientation:(NSInteger)orientation {
+    self.rotation = orientation;
 }
 @end
 

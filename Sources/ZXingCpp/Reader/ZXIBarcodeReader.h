@@ -13,7 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 NS_SWIFT_SENDABLE
 @interface ZXIBarcodeReader : NSObject
-@property(nonatomic, strong) ZXIReaderOptions *options;
+@property(nonatomic, strong, readonly) ZXIReaderOptions *options;
 
 -(instancetype)initWithOptions:(ZXIReaderOptions*)options;
 

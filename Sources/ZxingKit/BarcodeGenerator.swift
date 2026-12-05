@@ -4,6 +4,10 @@ import ZXingCpp
 
 /// A highly-optimized, thread-safe barcode generator leveraging zxing-cpp and bundled libzint vector rendering.
 public struct BarcodeGenerator: Sendable {
+    private struct GeneratedImageBox: @unchecked Sendable {
+        let image: CGImage?
+    }
+
     /// The barcode format to generate.
     public let format: BarcodeFormat
     /// Target image width in pixels.
@@ -66,23 +70,23 @@ public struct BarcodeGenerator: Sendable {
         }
     }
 
-    /// Asynchronously encodes a text string into a barcode `CGImage`.
+    /// Asynchronously encodes a text string into a barcode `CGImage` on a dedicated background queue.
     /// - Parameter string: The text string to encode.
     /// - Returns: A `CGImage` containing the rendered barcode bitmap, or `nil` if generation fails.
-    /// - Throws: ``ZxingError/generationFailed(_:)`` if encoding fails.
+    /// - Throws: ``ZxingError/generationFailed(_:)`` or `CancellationError`.
     public func writeAsync(string: String) async throws -> CGImage? {
-        try await Task.detached(priority: .userInitiated) {
-            try self.write(string: string)
-        }.value
+        try await ZxingProcessingQueue.offload {
+            GeneratedImageBox(image: try self.write(string: string))
+        }.image
     }
 
-    /// Asynchronously encodes raw binary byte data into a barcode `CGImage`.
+    /// Asynchronously encodes raw binary byte data into a barcode `CGImage` on a dedicated background queue.
     /// - Parameter data: The raw byte data to encode.
     /// - Returns: A `CGImage` containing the rendered barcode bitmap, or `nil` if generation fails.
-    /// - Throws: ``ZxingError/generationFailed(_:)`` if encoding fails.
+    /// - Throws: ``ZxingError/generationFailed(_:)`` or `CancellationError`.
     public func writeAsync(data: Data) async throws -> CGImage? {
-        try await Task.detached(priority: .userInitiated) {
-            try self.write(data: data)
-        }.value
+        try await ZxingProcessingQueue.offload {
+            GeneratedImageBox(image: try self.write(data: data))
+        }.image
     }
 }

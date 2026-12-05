@@ -74,6 +74,14 @@
     self.cppOpts = self.cppOpts.setTryDownscale(tryDownscale);
 }
 
+-(BOOL)tryDenoise {
+    return self.cppOpts.tryDenoise();
+}
+
+-(void)setTryDenoise:(BOOL)tryDenoise {
+    self.cppOpts = self.cppOpts.setTryDenoise(tryDenoise);
+}
+
 -(BOOL)isPure {
     return self.cppOpts.isPure();
 }
@@ -146,6 +154,8 @@ ZXing::Binarizer toNativeBinarizer(ZXIBinarizer binarizer) {
     self.cppOpts = self.cppOpts.setMaxNumberOfSymbols(maxNumberOfSymbols);
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 -(BOOL)tryCode39ExtendedMode {
     return self.cppOpts.tryCode39ExtendedMode();
 }
@@ -169,6 +179,7 @@ ZXing::Binarizer toNativeBinarizer(ZXIBinarizer binarizer) {
 -(void)setValidateITFCheckSum:(BOOL)validateITFCheckSum {
     self.cppOpts = self.cppOpts.setValidateITFCheckSum(validateITFCheckSum);
 }
+#pragma clang diagnostic pop
 
 -(BOOL)returnErrors {
     return self.cppOpts.returnErrors();

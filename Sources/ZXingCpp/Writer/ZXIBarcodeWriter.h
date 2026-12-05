@@ -9,7 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 NS_SWIFT_SENDABLE
 @interface ZXIBarcodeWriter : NSObject
-@property(nonatomic, strong) ZXIWriterOptions *options;
+@property(nonatomic, strong, readonly) ZXIWriterOptions *options;
 
 /// Use `initWithOptions:` instead. Calling bare `init` leaves `options` unset.
 - (instancetype)init NS_UNAVAILABLE;
