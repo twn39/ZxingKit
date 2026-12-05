@@ -47,6 +47,14 @@ jobs:
           chmod +x ./scripts/coverage.sh
           ./scripts/coverage.sh --html
 
+      - name: Run Release Tests
+        run: |
+          swift test -c release
+
+      - name: Build for iOS Simulator (UIKit Verification)
+        run: |
+          xcodebuild build -scheme ZxingKit -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+
       - name: Upload Code Coverage Report
         uses: actions/upload-artifact@v7
         with:
