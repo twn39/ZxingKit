@@ -881,7 +881,7 @@ static DetectorResult SampleGridCorrected(const BitMatrix& image, int width, int
 			auto p = mod2Pix(PointF{topCenterLUT(x), my});
 			if (!image.isIn(p))
 				return {};
-			log(p, 3);
+			log(p, LOG_B);
 			if (image.get(p))
 				res.set(x, y);
 		}
@@ -1018,7 +1018,13 @@ static DetectorResults Scan(EdgeTracer& startTracer, std::array<DMRegressionLine
 		CHECK(version);
 
 		auto movedTowardsBy = [](PointF a, PointF b1, PointF b2, auto d) {
+#if 0
+			auto x = normalized(b1 - a);
+			auto y = normalized(b2 - a);
+			return a + d * x + d * y;
+#else
 			return a + d * normalized(normalized(b1 - a) + normalized(b2 - a));
+#endif
 		};
 
 		// shrink shape by half a pixel to go from center of white pixel outside of code to the edge between white and black
@@ -1041,51 +1047,45 @@ static DetectorResults Scan(EdgeTracer& startTracer, std::array<DMRegressionLine
 		apX.back() = dimT - 1;
 		apY.back() = dimR - 1;
 		auto apP = Matrix<std::optional<PointF>>(Size(apX), Size(apY));
+		auto grid = LocalGrid(*startTracer.img, mod2Pix, {dimT, dimR});
 
-		constexpr PointI l(-1, 0), r(1, 0), u(0, -1), d(0, 1);
+		if (version->dataBlocksX() == 1 && version->dataBlocksY() == 1) {
+			if (auto res = SampleGrid(*startTracer.img, dimT, dimR, mod2Pix); res.isValid())
+				co_yield std::move(res);
+		} else {
+			for (int y = 0; y < Size(apY); ++y)
+				for (int x = 0; x < Size(apX); ++x) {
+					std::optional<PointF> ap;
+					PointI api{apX[x], apY[y]};
+					int Nx = Size(apX) - 1, Ny = Size(apY) - 1;
+					using enum LocalGrid::Pattern;
 
-		// Find the position of the alignment pattern center by looking for the given b/w patterns around the initial estimate
-		// based on the mod2Pix projection.
-		auto findAP = [&](PointI p, PointI offset, int radius, PointI timingStart, LocalGrid::Directions timingDirs, PointI blackStart,
-						  LocalGrid::Directions blackDirs, PointI whiteStart,
-						  LocalGrid::Directions whiteDirs) -> std::optional<PointF> {
-			auto lg = LocalGrid(*startTracer.img, mod2Pix, p, {dimT, dimR}, offset);
-			if (lg.findPattern(radius, timingStart, timingDirs, blackStart, blackDirs, whiteStart, whiteDirs))
-				return lg.getPos();
-			return {};
-		};
+					if (x == 0 && y == 0) // top-left
+						ap = grid.at(api, {2, 1}).find({{"r", BW, {}, 5}, {"d", B, {}}, {"dr", W, {-1, -1}}}, 4);
+					else if (x == Nx && y == 0) // top-right
+						ap = grid.at(api, {-1, 1}).find({{"ld", WB, {}}, {"dl", W, {1, -1}}}, 4);
+					else if (x == Nx && y == Ny) // bottom-right
+						ap = grid.at(api, {-1, -2}).find({{"u", BW, {}, 5}, {"l", B, {}}, {"ul", W, {1, 1}}}, 4);
+					else if (x == 0 && y == Ny) // bottom-left
+						ap = grid.at(api, {1, -1}).find({{"ur", B, {}}, {"ur", W, {-1, 1}}}, 4);
+					else if (x == 0) // left
+						ap = grid.at(api, {2, 0}).find({{"r", WB, {1, 0}}, {"udr", B, {0, -1}}, {"ud", W, {-1, 0}}}, 4);
+					else if (x == Nx) // right
+						ap = grid.at(api, {-1, 0}).find({{"lud", WB, {}}, {"l", B, {0, -1}}, {"ud", W, {1, 0}}}, 4);
+					else if (y == 0) // top
+						ap = grid.at(api, {0, -1}).find({{"lrd", WB, {-1, 0}}, {"d", B, {}}, {"lr", W, {0, -1}}}, 4);
+					else if (y == Ny) // bottom
+						ap = grid.at(api, {-1, -1}).find({{"u", WB, {-1, -1}}, {"lru", B, {}}, {"lr", W, {0, 1}}}, 4);
+					else // center
+						ap = grid.at(api, {-1, 0}).find({{"lrud", WB, {-1, 0}}, {"lrud", B, {0, -1}}}, 4);
 
-		for (int y = 0; y < Size(apY); ++y)
-			for (int x = 0; x < Size(apX); ++x) {
-				std::optional<PointF> ap;
-				PointI api{apX[x], apY[y]};
-				int Nx = Size(apX) - 1, Ny = Size(apY) - 1;
+					if (ap)
+						apP.set(x, y, *ap);
+				}
 
-				if (x == 0 && y == 0) // top-left
-					ap = findAP(api, {2, 0}, 4, {1, 0}, std::array{r}, {0, 0}, std::array{d}, {-1, -1}, std::array{d, r});
-				else if (x == Nx && y == 0) // top-right
-					ap = findAP(api, {-1, 1}, 4, {0, 0}, std::array{l, d}, {}, {}, {1, -1}, std::array{d, l});
-				else if (x == Nx && y == Ny) // bottom-right
-					ap = findAP(api, {-0, -2}, 4, {0, -1}, std::array{u}, {0, 0}, std::array{l}, {1, 1}, std::array{u, l});
-				else if (x == 0 && y == Ny) // bottom-left
-					ap = findAP(api, {1, -1}, 4, {}, {}, {0, 0}, std::array{u, r}, {-1, 1}, std::array{u, r});
-				else if (x == 0) // left
-					ap = findAP(api, {2, 0}, 3, {1, 0}, std::array{r}, {0, -1}, std::array{u, d, r}, {}, {});
-				else if (x == Nx) // right
-					ap = findAP(api, {-1, 0}, 3, {0, 0}, std::array{l, u, d}, {0, -1}, std::array{l}, {}, {});
-				else if (y == 0) // top
-					ap = findAP(api, {-1, 0}, 3, {-1, 0}, std::array{l, r, d}, {0, 0}, std::array{d}, {}, {});
-				else if (y == Ny) // bottom
-					ap = findAP(api, {-1, -1}, 3, {-1, -1}, std::array{u}, {0, 0}, std::array{l, r, u}, {}, {});
-				else // center
-					ap = findAP(api, {-1, 0}, 3, {-1, 0}, std::array{l, r, u, d}, {0, -1}, std::array{l, r, u, d}, {}, {});
-
-				if (ap)
-					apP.set(x, y, *ap);
-			}
-
-		if (auto res = SampleGrid(*startTracer.img, dimT, dimR, mod2Pix, std::move(apP), apX, apY); res.isValid())
-			co_yield std::move(res);
+			if (auto res = SampleGrid(*startTracer.img, dimT, dimR, mod2Pix, std::move(apP), apX, apY); res.isValid())
+				co_yield std::move(res);
+		}
 #else
 		if (auto res = SampleGrid(*startTracer.img, dimT, dimR, mod2Pix); res.isValid())
 			co_yield std::move(res);
