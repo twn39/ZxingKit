@@ -6,9 +6,13 @@ import UIKit
 
 extension BarcodeScanner {
     /// Scans a `UIImage` for barcodes.
+    ///
+    /// - Note: Decoding operates on the underlying `cgImage` (or `ciImage`) pixel buffer.
+    ///   If `image.imageOrientation != .up`, `roi` and the returned ``BarcodeResult/position``
+    ///   coordinates are expressed in the raw unrotated pixel space of the underlying image.
     /// - Parameters:
     ///   - image: The `UIImage` to scan.
-    ///   - roi: Optional Region of Interest (ROI) rectangle.
+    ///   - roi: Optional Region of Interest (ROI) rectangle in raw underlying image coordinates.
     /// - Returns: An array of detected ``BarcodeResult``.
     public func read(image: UIImage, roi: CGRect? = nil) throws -> [BarcodeResult] {
         guard let cgImage = image.cgImage else {
@@ -21,9 +25,13 @@ extension BarcodeScanner {
     }
 
     /// Asynchronously scans a `UIImage` for barcodes.
+    ///
+    /// - Note: Decoding operates on the underlying `cgImage` (or `ciImage`) pixel buffer.
+    ///   If `image.imageOrientation != .up`, `roi` and the returned ``BarcodeResult/position``
+    ///   coordinates are expressed in the raw unrotated pixel space of the underlying image.
     /// - Parameters:
     ///   - image: The `UIImage` to scan.
-    ///   - roi: Optional Region of Interest (ROI) rectangle.
+    ///   - roi: Optional Region of Interest (ROI) rectangle in raw underlying image coordinates.
     /// - Returns: An array of detected ``BarcodeResult``.
     public func readAsync(image: UIImage, roi: CGRect? = nil) async throws -> [BarcodeResult] {
         if let cgImage = image.cgImage {

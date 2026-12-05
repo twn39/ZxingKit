@@ -45,7 +45,10 @@ let package = Package(
         .target(
             name: "ZxingKit",
             dependencies: ["ZXingCpp"],
-            path: "Sources/ZxingKit"
+            path: "Sources/ZxingKit",
+            resources: [
+                .copy("PrivacyInfo.xcprivacy")
+            ]
         ),
         .testTarget(
             name: "ZxingKitTests",
