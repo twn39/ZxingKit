@@ -11,6 +11,8 @@
 #import "ZXIPosition+Helper.h"
 #import "ZXIErrors.h"
 #import <algorithm>
+#import <cstring>
+#import <memory>
 
 using namespace ZXing;
 
@@ -56,7 +58,9 @@ NSDictionary<NSString *, id> *getExtra(const ZXing::Barcode &barcode) {
         return @{};
     }
 
-    NSData *data = [NSData dataWithBytes:json.data() length:json.size()];
+    NSData *data = [NSData dataWithBytesNoCopy:const_cast<char *>(json.data())
+                                        length:json.size()
+                                  freeWhenDone:NO];
     NSError *jsonError = nil;
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
     if (jsonError || ![obj isKindOfClass:[NSDictionary class]]) {
@@ -87,21 +91,35 @@ static ZXIPixelROI resolvePixelROI(CGRect cropRect, int fullWidth, int fullHeigh
         roi.width  = static_cast<int>(cropRect.size.width);
         roi.height = static_cast<int>(cropRect.size.height);
     }
-    roi.left  = std::min(roi.left,  fullWidth  - 1);
-    roi.top   = std::min(roi.top,   fullHeight - 1);
-    roi.width = std::min(roi.width,  fullWidth  - roi.left);
-    roi.height= std::min(roi.height, fullHeight - roi.top);
+    roi.left   = std::max(0, std::min(roi.left,  fullWidth  - 1));
+    roi.top    = std::max(0, std::min(roi.top,   fullHeight - 1));
+    roi.width  = std::max(1, std::min(roi.width,  fullWidth  - roi.left));
+    roi.height = std::max(1, std::min(roi.height, fullHeight - roi.top));
     return roi;
 }
 
-// Thread-safe process-wide CIContext per Apple Core Image best practices.
+// Thread-safe process-wide CIContext and grayscale CGColorSpace per Apple best practices.
 static CIContext *sharedCIContext(void) {
     static CIContext *context = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        context = [[CIContext alloc] initWithOptions:@{kCIContextWorkingColorSpace: [NSNull null]}];
+        context = [[CIContext alloc] initWithOptions:@{
+            kCIContextCacheIntermediates: @NO
+        }];
     });
     return context;
+}
+
+static CGColorSpaceRef sharedGrayColorSpace(void) {
+    static CGColorSpaceRef colorSpace = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2);
+        if (!colorSpace) {
+            colorSpace = CGColorSpaceCreateDeviceGray();
+        }
+    });
+    return colorSpace;
 }
 
 struct CVPixelBufferReadLockGuard {
@@ -127,6 +145,8 @@ static ZXIPixelFormatMapping mapCVPixelFormat(OSType pixelFormat) {
         case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
         case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
             return {ImageFormat::Lum, true, true};
+        case kCVPixelFormatType_OneComponent8:
+            return {ImageFormat::Lum, false, true};
         case kCVPixelFormatType_32BGRA:
             return {ImageFormat::BGRA, false, true};
         case kCVPixelFormatType_32ARGB:
@@ -242,14 +262,48 @@ static ZXIPixelFormatMapping mapCVPixelFormat(OSType pixelFormat) {
         SetNSError(error, ZXIReaderError, "Invalid CIImage (nil)");
         return nil;
     }
-    CGImageRef cgImage = [sharedCIContext() createCGImage:image fromRect:image.extent];
-    if (!cgImage) {
-        SetNSError(error, ZXIReaderError, "Failed to create CGImage from CIImage");
+
+    // Zero-copy fast path: Apple guarantees CIImage.pixelBuffer is non-nil only when
+    // backed directly by an untransformed/uncropped CVPixelBuffer.
+    if (image.pixelBuffer != NULL) {
+        return [self readCVPixelBuffer:image.pixelBuffer cropRect:cropRect error:error];
+    }
+
+    CGRect extent = image.extent;
+    if (CGRectIsEmpty(extent) || CGRectIsInfinite(extent)) {
+        SetNSError(error, ZXIReaderError, "Invalid CIImage extent (empty or infinite)");
         return nil;
     }
-    auto results = [self readCGImage:cgImage cropRect:cropRect error:error];
-    CGImageRelease(cgImage);
-    return results;
+
+    int fullWidth = static_cast<int>(CGRectGetWidth(extent));
+    int fullHeight = static_cast<int>(CGRectGetHeight(extent));
+    if (fullWidth <= 0 || fullHeight <= 0) {
+        SetNSError(error, ZXIReaderError, "Invalid CIImage dimensions");
+        return nil;
+    }
+
+    ZXIPixelROI roi = resolvePixelROI(cropRect, fullWidth, fullHeight);
+    size_t byteCount = static_cast<size_t>(roi.width) * static_cast<size_t>(roi.height);
+    auto data = std::make_unique_for_overwrite<uint8_t[]>(byteCount);
+
+    // Core Image bounds use bottom-left origin while render:toBitmap: writes rows top-to-bottom.
+    CGFloat ciOriginY = extent.origin.y + (extent.size.height - roi.top - roi.height);
+    CGRect renderBounds = CGRectMake(
+        extent.origin.x + roi.left,
+        ciOriginY,
+        roi.width,
+        roi.height
+    );
+
+    [sharedCIContext() render:image
+                     toBitmap:data.get()
+                     rowBytes:roi.width
+                       bounds:renderBounds
+                       format:kCIFormatL8
+                   colorSpace:sharedGrayColorSpace()];
+
+    ImageView imageView(data.get(), roi.width, roi.height, ImageFormat::Lum);
+    return [self readImageView:imageView cropRect:CGRectZero error:error];
 }
 
 - (NSArray<ZXIResult *> *)readCGImage:(nonnull CGImageRef)image
@@ -278,17 +332,26 @@ static ZXIPixelFormatMapping mapCVPixelFormat(OSType pixelFormat) {
     size_t targetHeight = static_cast<size_t>(roi.height);
     BOOL isCropped = (targetWidth < fullCols || targetHeight < fullRows);
 
-    std::vector<uint8_t> data(targetWidth * targetHeight);
-    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceGray();
-    CGContextRef contextRef = CGBitmapContextCreate(data.data(),
+    size_t byteCount = targetWidth * targetHeight;
+    auto data = std::make_unique_for_overwrite<uint8_t[]>(byteCount);
+    CGImageAlphaInfo alphaInfo = CGImageGetAlphaInfo(image);
+    bool hasAlpha = (alphaInfo != kCGImageAlphaNone &&
+                     alphaInfo != kCGImageAlphaNoneSkipFirst &&
+                     alphaInfo != kCGImageAlphaNoneSkipLast);
+    if (hasAlpha) {
+        // Composite transparent-background barcodes (e.g. transparent PNG QR codes) onto white.
+        std::memset(data.get(), 0xFF, byteCount);
+    }
+
+    CGContextRef contextRef = CGBitmapContextCreate(data.get(),
                                                     targetWidth,
                                                     targetHeight,
                                                     8,
                                                     targetWidth,
-                                                    colorSpace,
+                                                    sharedGrayColorSpace(),
                                                     kCGBitmapByteOrderDefault);
-    CGColorSpaceRelease(colorSpace);
     if (contextRef) {
+        CGContextSetInterpolationQuality(contextRef, kCGInterpolationNone);
         if (isCropped) {
             CGFloat drawY = -static_cast<CGFloat>(fullRows - top - targetHeight);
             CGContextDrawImage(contextRef, CGRectMake(-static_cast<CGFloat>(left), drawY, static_cast<CGFloat>(fullCols), static_cast<CGFloat>(fullRows)), image);
@@ -298,11 +361,10 @@ static ZXIPixelFormatMapping mapCVPixelFormat(OSType pixelFormat) {
         CGContextRelease(contextRef);
     }
 
-    ImageView imageView = ImageView(
-              static_cast<const uint8_t *>(data.data()),
-              static_cast<int>(targetWidth),
-              static_cast<int>(targetHeight),
-              ImageFormat::Lum);
+    ImageView imageView(data.get(),
+                        static_cast<int>(targetWidth),
+                        static_cast<int>(targetHeight),
+                        ImageFormat::Lum);
     return [self readImageView:imageView cropRect:CGRectZero error:error];
 }
 
@@ -317,8 +379,8 @@ static ZXIPixelFormatMapping mapCVPixelFormat(OSType pixelFormat) {
             targetView = imageView.cropped(roi.left, roi.top, roi.width, roi.height);
         }
         Barcodes results = ReadBarcodes(targetView, _snapshotOpts);
-        NSMutableArray* zxiResults = [NSMutableArray array];
-        for (auto result: results) {
+        NSMutableArray* zxiResults = [NSMutableArray arrayWithCapacity:results.size()];
+        for (const auto& result : results) {
             // Issue #2: ZXing::Position (QuadrilateralI) has no isValid().
             // For any real detection, at least one corner will be non-zero.
             // Only generated/synthesized results with no detection may yield all-zero coordinates.

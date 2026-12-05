@@ -226,6 +226,125 @@ struct BarcodeScannerTests {
         #expect(missResults.isEmpty)
     }
 
+    @Test("CIImage top-left ROI orientation and pixelBuffer fast path")
+    func testCIImageROIOrientationAndPixelBufferFastPath() throws {
+        let textToEncode = "CIImage_ROI_TopLeft"
+        let generator = BarcodeGenerator(format: .qrCode, width: 160, height: 160)
+        let qrImage = try #require(try generator.write(string: textToEncode))
+
+        let canvasSize = 400
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: canvasSize,
+            height: canvasSize,
+            bitsPerComponent: 8,
+            bytesPerRow: canvasSize * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: canvasSize, height: canvasSize))
+        ctx.draw(qrImage, in: CGRect(x: 10, y: canvasSize - qrImage.height - 10, width: qrImage.width, height: qrImage.height))
+        let canvasCI = CIImage(cgImage: try #require(ctx.makeImage()))
+        let scanner = BarcodeScanner(formats: [.qrCode])
+
+        let fullResult = try #require(try scanner.read(ciImage: canvasCI).first)
+        #expect(fullResult.text == textToEncode)
+        let fullBox = try #require(fullResult.position?.boundingBox)
+        #expect(fullBox.maxY < 200, "CIImage position must be top-left origin, got maxY=\(fullBox.maxY)")
+
+        let topLeftROI = try scanner.read(ciImage: canvasCI, roi: CGRect(x: 0.0, y: 0.0, width: 0.5, height: 0.5))
+        #expect(topLeftROI.first?.text == textToEncode)
+        let bottomRightROI = try scanner.read(ciImage: canvasCI, roi: CGRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5))
+        #expect(bottomRightROI.isEmpty)
+
+        let argbBuffer = try #require(TestMediaHelpers.makePixelBuffer(from: qrImage))
+        let pbResults = try scanner.read(ciImage: CIImage(cvPixelBuffer: argbBuffer))
+        #expect(pbResults.first?.text == textToEncode)
+    }
+
+    @Test("OneComponent8 grayscale CVPixelBuffer zero-copy path")
+    func testOneComponent8GrayscalePixelBuffer() throws {
+        let textToEncode = "OneComponent8_FastPath"
+        let generator = BarcodeGenerator(format: .qrCode, width: 160, height: 160)
+        let qrImage = try #require(try generator.write(string: textToEncode))
+
+        var grayBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            qrImage.width,
+            qrImage.height,
+            kCVPixelFormatType_OneComponent8,
+            nil,
+            &grayBuffer
+        )
+        #expect(status == kCVReturnSuccess)
+        let unwrappedGray = try #require(grayBuffer)
+        CVPixelBufferLockBaseAddress(unwrappedGray, [])
+        if let base = CVPixelBufferGetBaseAddress(unwrappedGray),
+           let grayCtx = CGContext(
+               data: base,
+               width: qrImage.width,
+               height: qrImage.height,
+               bitsPerComponent: 8,
+               bytesPerRow: CVPixelBufferGetBytesPerRow(unwrappedGray),
+               space: CGColorSpaceCreateDeviceGray(),
+               bitmapInfo: CGImageAlphaInfo.none.rawValue
+           ) {
+            grayCtx.draw(qrImage, in: CGRect(x: 0, y: 0, width: qrImage.width, height: qrImage.height))
+        }
+        CVPixelBufferUnlockBaseAddress(unwrappedGray, [])
+
+        let scanner = BarcodeScanner(formats: [.qrCode])
+        let grayResults = try scanner.read(pixelBuffer: unwrappedGray)
+        #expect(grayResults.first?.text == textToEncode)
+    }
+
+    @Test("Transparent-background PNG CGImage scans accurately via white alpha compositing")
+    func testTransparentBackgroundQRCode() throws {
+        let textToEncode = "Transparent_Alpha_QR"
+        let generator = BarcodeGenerator(format: .qrCode, width: 200, height: 200)
+        let opaqueQR = try #require(try generator.write(string: textToEncode))
+
+        // Build an RGBA image where dark modules are opaque black (0,0,0,255)
+        // and light background pixels are fully transparent (0,0,0,0).
+        let width = opaqueQR.width
+        let height = opaqueQR.height
+        var grayPixels = [UInt8](repeating: 255, count: width * height)
+        let grayCtx = try #require(CGContext(
+            data: &grayPixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ))
+        grayCtx.draw(opaqueQR, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var rgbaPixels = [UInt8](repeating: 0, count: width * height * 4)
+        for i in 0..<(width * height) {
+            let isDark = grayPixels[i] < 128
+            // Dark pixel = (0, 0, 0, 255); transparent white background = (0, 0, 0, 0)
+            rgbaPixels[i * 4 + 3] = isDark ? 255 : 0
+        }
+
+        let rgbaCtx = try #require(CGContext(
+            data: &rgbaPixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let transparentQR = try #require(rgbaCtx.makeImage())
+
+        let scanner = BarcodeScanner(formats: [.qrCode])
+        let results = try scanner.read(cgImage: transparentQR)
+        #expect(results.first?.text == textToEncode)
+    }
+
     @Test("Concurrency Sendable cross-actor safety verification")
     func testSendableConcurrencySafety() async throws {
         let scanner = BarcodeScanner(formats: [.qrCode])
