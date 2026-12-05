@@ -14,134 +14,114 @@
 
 using namespace ZXing;
 
+@interface ZXIBarcodeWriter () {
+    ZXIFormat _format;
+    int _width;
+    int _height;
+    int _margin;
+    int _ecLevel;
+}
+@property(nonatomic, strong, readwrite) ZXIWriterOptions *options;
+@end
+
 @implementation ZXIBarcodeWriter
 
 - (instancetype)init {
-    return [self initWithOptions: [[ZXIWriterOptions alloc] init]];
+    return [self initWithOptions:[[ZXIWriterOptions alloc] init]];
 }
 
-- (instancetype)initWithOptions:(ZXIWriterOptions*)options{
+- (instancetype)initWithOptions:(ZXIWriterOptions *)options {
     self = [super init];
-    self.options = options;
+    if (self) {
+        _options = options;
+        _format = options.format;
+        _width = options.width;
+        _height = options.height;
+        _margin = options.margin;
+        _ecLevel = options.ecLevel;
+    }
     return self;
 }
 
--(CGImageRef)writeData:(NSData *)data
-                 error:(NSError *__autoreleasing  _Nullable *)error {
+- (CGImageRef)writeData:(NSData *)data
+                  error:(NSError *__autoreleasing _Nullable *)error {
     if (!data || [data length] == 0) {
         SetNSError(error, ZXIWriterError, "Data is empty or nil");
         return nil;
     }
-    return [self encodeBytes:(const uint8_t *)[data bytes]
-                      length:(int)[data length]
-                      format:self.options.format
-                       width:self.options.width
-                      height:self.options.height
-                      margin:self.options.margin
-                     ecLevel:self.options.ecLevel
-                       error:error];
+    const uint8_t *bytes = static_cast<const uint8_t *>([data bytes]);
+    int length = static_cast<int>([data length]);
+    if (!bytes || length <= 0) {
+        SetNSError(error, ZXIWriterError, "Data pointer is NULL or length is non-positive");
+        return nil;
+    }
+    try {
+        CreatorOptions opts = [self makeCreatorOptions];
+        Barcode barcode = CreateBarcodeFromBytes(bytes, length, opts);
+        return [self renderBarcode:barcode error:error];
+    } catch (std::exception &e) {
+        SetNSError(error, ZXIWriterError, e.what());
+        return nil;
+    } catch (...) {
+        SetNSError(error, ZXIWriterError, "An unknown error occurred during barcode byte encoding");
+        return nil;
+    }
 }
 
--(CGImageRef)writeString:(NSString *)contents
-                   error:(NSError *__autoreleasing  _Nullable *)error {
+- (CGImageRef)writeString:(NSString *)contents
+                    error:(NSError *__autoreleasing _Nullable *)error {
     if (!contents) {
         SetNSError(error, ZXIWriterError, "Contents string is nil");
         return nil;
     }
-    return [self encodeText:[contents UTF8String] ?: ""
-                     format:self.options.format
-                      width:self.options.width
-                     height:self.options.height
-                     margin:self.options.margin
-                    ecLevel:self.options.ecLevel
-                      error:error];
-}
-
--(CGImageRef)encodeText:(std::string)content
-                 format:(ZXIFormat)format
-                  width:(int)width
-                 height:(int)height
-                 margin:(int)margin
-                ecLevel:(int)ecLevel
-                  error:(NSError *__autoreleasing  _Nullable *)error {
     try {
-        BarcodeFormat zf = BarcodeFormatFromZXIFormat(format);
-        std::string optStr = "";
-        if (ecLevel >= 0) {
-            optStr = "ecLevel=" + std::to_string(ecLevel);
-        }
-        CreatorOptions opts(zf, optStr);
+        CreatorOptions opts = [self makeCreatorOptions];
+        std::string content([contents UTF8String] ?: "");
         Barcode barcode = CreateBarcodeFromText(content, opts);
-        if (!barcode.isValid()) {
-            SetNSError(error, ZXIWriterError, barcode.error().msg().c_str());
-            return nil;
-        }
-
-        WriterOptions wOpts;
-        if (margin >= 0) {
-            wOpts.addQuietZones(margin > 0);
-        }
-        if (width > 0 && barcode.symbol().width() > 0) {
-            int totalSymModules = barcode.symbol().width() + (margin != 0 ? 8 : 0);
-            int scale = std::max(1, width / totalSymModules);
-            wOpts.scale(scale);
-        }
-
-        Image img = WriteBarcodeToImage(barcode, wOpts);
-        return [self imageToCGImage:img];
-    } catch(std::exception &e) {
+        return [self renderBarcode:barcode error:error];
+    } catch (std::exception &e) {
         SetNSError(error, ZXIWriterError, e.what());
         return nil;
-    } catch(...) {
+    } catch (...) {
         SetNSError(error, ZXIWriterError, "An unknown error occurred during barcode encoding");
         return nil;
     }
 }
 
--(CGImageRef)encodeBytes:(const uint8_t*)data
-                  length:(int)length
-                  format:(ZXIFormat)format
-                   width:(int)width
-                  height:(int)height
-                  margin:(int)margin
-                 ecLevel:(int)ecLevel
-                   error:(NSError *__autoreleasing  _Nullable *)error {
-    if (!data || length <= 0) {
-        SetNSError(error, ZXIWriterError, "Data pointer is NULL or length is non-positive");
+- (CreatorOptions)makeCreatorOptions {
+    BarcodeFormat zf = BarcodeFormatFromZXIFormat(_format);
+    std::string optStr = _ecLevel >= 0 ? ("ecLevel=" + std::to_string(_ecLevel)) : "";
+    return CreatorOptions(zf, optStr);
+}
+
+- (CGImageRef)renderBarcode:(const Barcode &)barcode
+                      error:(NSError *__autoreleasing _Nullable *)error {
+    if (!barcode.isValid()) {
+        SetNSError(error, ZXIWriterError, barcode.error().msg().c_str());
         return nil;
     }
-    try {
-        BarcodeFormat zf = BarcodeFormatFromZXIFormat(format);
-        std::string optStr = "";
-        if (ecLevel >= 0) {
-            optStr = "ecLevel=" + std::to_string(ecLevel);
-        }
-        CreatorOptions opts(zf, optStr);
-        Barcode barcode = CreateBarcodeFromBytes(data, length, opts);
-        if (!barcode.isValid()) {
-            SetNSError(error, ZXIWriterError, barcode.error().msg().c_str());
-            return nil;
-        }
 
-        WriterOptions wOpts;
-        if (margin >= 0) {
-            wOpts.addQuietZones(margin > 0);
-        }
-        if (width > 0 && barcode.symbol().width() > 0) {
-            int totalSymModules = barcode.symbol().width() + (margin != 0 ? 8 : 0);
-            int scale = std::max(1, width / totalSymModules);
-            wOpts.scale(scale);
-        }
-
-        Image img = WriteBarcodeToImage(barcode, wOpts);
-        return [self imageToCGImage:img];
-    } catch(std::exception &e) {
-        SetNSError(error, ZXIWriterError, e.what());
-        return nil;
-    } catch(...) {
-        SetNSError(error, ZXIWriterError, "An unknown error occurred during barcode byte encoding");
-        return nil;
+    WriterOptions wOpts;
+    if (_margin >= 0) {
+        wOpts.addQuietZones(_margin > 0);
     }
+    if (_width > 0 || _height > 0) {
+        int symW = barcode.symbol().width();
+        int symH = barcode.symbol().height();
+        int pad = (_margin != 0 ? 8 : 0);
+        int scaleW = (_width > 0 && symW > 0) ? (_width / (symW + pad)) : 0;
+        int scaleH = (_height > 0 && symH > 0) ? (_height / (symH + pad)) : 0;
+        int scale = 1;
+        if (scaleW > 0 && scaleH > 0) {
+            scale = std::min(scaleW, scaleH);
+        } else {
+            scale = std::max(1, std::max(scaleW, scaleH));
+        }
+        wOpts.scale(std::max(1, scale));
+    }
+
+    Image img = WriteBarcodeToImage(barcode, wOpts);
+    return [self imageToCGImage:img];
 }
 
 -(CGImageRef)imageToCGImage:(const Image&)img {

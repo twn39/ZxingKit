@@ -1,5 +1,8 @@
 module ZXingCpp {
     umbrella header "UmbrellaHeader.h"
+    exclude header "Version.h"
+    exclude header "ZXIFormatHelper.h"
+    exclude header "Reader/ZXIPosition+Helper.h"
     export *
     module * { export * }
 }

@@ -50,6 +50,21 @@ ZXIGTIN *getGTIN(const ZXing::Barcode &barcode) {
     }
 }
 
+NSDictionary<NSString *, id> *getExtra(const ZXing::Barcode &barcode) {
+    std::string json = barcode.extra();
+    if (json.empty()) {
+        return @{};
+    }
+
+    NSData *data = [NSData dataWithBytes:json.data() length:json.size()];
+    NSError *jsonError = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+    if (jsonError || ![obj isKindOfClass:[NSDictionary class]]) {
+        return @{};
+    }
+    return (NSDictionary<NSString *, id> *)obj;
+}
+
 // Issue #8: Shared ROI pixel resolution — eliminates duplicated normalised/pixel coordinate logic.
 struct ZXIPixelROI { int left, top, width, height; };
 
@@ -79,31 +94,73 @@ static ZXIPixelROI resolvePixelROI(CGRect cropRect, int fullWidth, int fullHeigh
     return roi;
 }
 
+// Thread-safe process-wide CIContext per Apple Core Image best practices.
+static CIContext *sharedCIContext(void) {
+    static CIContext *context = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        context = [[CIContext alloc] initWithOptions:@{kCIContextWorkingColorSpace: [NSNull null]}];
+    });
+    return context;
+}
+
+struct CVPixelBufferReadLockGuard {
+    CVPixelBufferRef buffer;
+    explicit CVPixelBufferReadLockGuard(CVPixelBufferRef buf) : buffer(buf) {
+        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    }
+    ~CVPixelBufferReadLockGuard() {
+        CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    }
+    CVPixelBufferReadLockGuard(const CVPixelBufferReadLockGuard&) = delete;
+    CVPixelBufferReadLockGuard& operator=(const CVPixelBufferReadLockGuard&) = delete;
+};
+
+struct ZXIPixelFormatMapping {
+    ImageFormat format;
+    bool isPlanar;
+    bool supported;
+};
+
+static ZXIPixelFormatMapping mapCVPixelFormat(OSType pixelFormat) {
+    switch (pixelFormat) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            return {ImageFormat::Lum, true, true};
+        case kCVPixelFormatType_32BGRA:
+            return {ImageFormat::BGRA, false, true};
+        case kCVPixelFormatType_32ARGB:
+            return {ImageFormat::ARGB, false, true};
+        case kCVPixelFormatType_32RGBA:
+            return {ImageFormat::RGBA, false, true};
+        default:
+            return {ImageFormat::None, false, false};
+    }
+}
+
 @interface ZXIReaderOptions()
 @property(nonatomic) ZXing::ReaderOptions cppOpts;
 @end
 
-@interface ZXIBarcodeReader()
-@property (nonatomic, strong) CIContext* ciContext;
+@interface ZXIBarcodeReader() {
+    ZXing::ReaderOptions _snapshotOpts;
+}
+@property(nonatomic, strong, readwrite) ZXIReaderOptions *options;
 @end
 
 @implementation ZXIBarcodeReader
 
 - (instancetype)init {
-    return [self initWithOptions: [[ZXIReaderOptions alloc] init]];
+    return [self initWithOptions:[[ZXIReaderOptions alloc] init]];
 }
 
 - (instancetype)initWithOptions:(ZXIReaderOptions*)options {
     self = [super init];
-    self.options = options;
-    return self;
-}
-
-- (CIContext *)ciContext {
-    if (!_ciContext) {
-        _ciContext = [[CIContext alloc] initWithOptions:@{kCIContextWorkingColorSpace: [NSNull new]}];
+    if (self) {
+        _options = options;
+        _snapshotOpts = options.cppOpts;
     }
-    return _ciContext;
+    return self;
 }
 
 - (NSArray<ZXIResult *> *)readCVPixelBuffer:(nonnull CVPixelBufferRef)pixelBuffer
@@ -116,119 +173,39 @@ static ZXIPixelROI resolvePixelROI(CGRect cropRect, int fullWidth, int fullHeigh
                                        error:(NSError *__autoreleasing _Nullable *)error {
     if (!pixelBuffer) {
         SetNSError(error, ZXIReaderError, "Invalid CVPixelBuffer (NULL)");
-        return @[];
+        return nil;
     }
 
-    OSType pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer);
+    auto mapping = mapCVPixelFormat(CVPixelBufferGetPixelFormatType(pixelBuffer));
+    if (mapping.supported) {
+        NSInteger cols = CVPixelBufferGetWidth(pixelBuffer);
+        NSInteger rows = CVPixelBufferGetHeight(pixelBuffer);
+        if (cols <= 0 || rows <= 0) {
+            return @[];
+        }
+        NSInteger bytesPerRow = mapping.isPlanar
+            ? CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            : CVPixelBufferGetBytesPerRow(pixelBuffer);
 
-    switch (pixelFormat) {
-        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
-        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: {
-            NSInteger cols = CVPixelBufferGetWidth(pixelBuffer);
-            NSInteger rows = CVPixelBufferGetHeight(pixelBuffer);
-            if (cols <= 0 || rows <= 0) {
-                return @[];
-            }
-            NSInteger bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
-            CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-            const uint8_t * bytes = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0));
-            if (!bytes) {
-                CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-                SetNSError(error, ZXIReaderError, "Failed to get base address of CVPixelBuffer");
-                return @[];
-            }
-            ImageView imageView = ImageView(
-                                            static_cast<const uint8_t *>(bytes),
-                                            static_cast<int>(cols),
-                                            static_cast<int>(rows),
-                                            ImageFormat::Lum,
-                                            static_cast<int>(bytesPerRow),
-                                            0);
-            NSArray* results = [self readImageView:imageView cropRect:cropRect error:error];
-            CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-            return results;
+        CVPixelBufferReadLockGuard lockGuard(pixelBuffer);
+        const uint8_t *bytes = static_cast<const uint8_t *>(
+            mapping.isPlanar
+                ? CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
+                : CVPixelBufferGetBaseAddress(pixelBuffer)
+        );
+        if (!bytes) {
+            SetNSError(error, ZXIReaderError, "Failed to get base address of CVPixelBuffer");
+            return nil;
         }
-        case kCVPixelFormatType_32BGRA: {
-            NSInteger cols = CVPixelBufferGetWidth(pixelBuffer);
-            NSInteger rows = CVPixelBufferGetHeight(pixelBuffer);
-            if (cols <= 0 || rows <= 0) {
-                return @[];
-            }
-            NSInteger bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
-            CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-            const uint8_t * bytes = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(pixelBuffer));
-            if (!bytes) {
-                CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-                SetNSError(error, ZXIReaderError, "Failed to get base address of CVPixelBuffer");
-                return @[];
-            }
-            ImageView imageView = ImageView(
-                                            static_cast<const uint8_t *>(bytes),
-                                            static_cast<int>(cols),
-                                            static_cast<int>(rows),
-                                            ImageFormat::BGRA,
-                                            static_cast<int>(bytesPerRow),
-                                            0);
-            NSArray* results = [self readImageView:imageView cropRect:cropRect error:error];
-            CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-            return results;
-        }
-        case kCVPixelFormatType_32ARGB: {
-            NSInteger cols = CVPixelBufferGetWidth(pixelBuffer);
-            NSInteger rows = CVPixelBufferGetHeight(pixelBuffer);
-            if (cols <= 0 || rows <= 0) {
-                return @[];
-            }
-            NSInteger bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
-            CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-            const uint8_t * bytes = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(pixelBuffer));
-            if (!bytes) {
-                CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-                SetNSError(error, ZXIReaderError, "Failed to get base address of CVPixelBuffer");
-                return @[];
-            }
-            ImageView imageView = ImageView(
-                                            static_cast<const uint8_t *>(bytes),
-                                            static_cast<int>(cols),
-                                            static_cast<int>(rows),
-                                            ImageFormat::ARGB,
-                                            static_cast<int>(bytesPerRow),
-                                            0);
-            NSArray* results = [self readImageView:imageView cropRect:cropRect error:error];
-            CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-            return results;
-        }
-        case kCVPixelFormatType_32RGBA: {
-            NSInteger cols = CVPixelBufferGetWidth(pixelBuffer);
-            NSInteger rows = CVPixelBufferGetHeight(pixelBuffer);
-            if (cols <= 0 || rows <= 0) {
-                return @[];
-            }
-            NSInteger bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
-            CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-            const uint8_t * bytes = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(pixelBuffer));
-            if (!bytes) {
-                CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-                SetNSError(error, ZXIReaderError, "Failed to get base address of CVPixelBuffer");
-                return @[];
-            }
-            ImageView imageView = ImageView(
-                                            static_cast<const uint8_t *>(bytes),
-                                            static_cast<int>(cols),
-                                            static_cast<int>(rows),
-                                            ImageFormat::RGBA,
-                                            static_cast<int>(bytesPerRow),
-                                            0);
-            NSArray* results = [self readImageView:imageView cropRect:cropRect error:error];
-            CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-            return results;
-        }
+        ImageView imageView(bytes, static_cast<int>(cols), static_cast<int>(rows),
+                            mapping.format, static_cast<int>(bytesPerRow), 0);
+        return [self readImageView:imageView cropRect:cropRect error:error];
     }
 
     CIImage *ciImg = [[CIImage alloc] initWithCVImageBuffer:pixelBuffer];
     if (!ciImg) {
         SetNSError(error, ZXIReaderError, "Failed to convert CVPixelBuffer to CIImage");
-        return @[];
+        return nil;
     }
     return [self readCIImage:ciImg cropRect:cropRect error:error];
 }
@@ -243,12 +220,12 @@ static ZXIPixelROI resolvePixelROI(CGRect cropRect, int fullWidth, int fullHeigh
                                         error:(NSError *__autoreleasing _Nullable *)error {
     if (!sampleBuffer) {
         SetNSError(error, ZXIReaderError, "Invalid CMSampleBuffer (NULL)");
-        return @[];
+        return nil;
     }
     CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pixelBuffer) {
         SetNSError(error, ZXIReaderError, "CMSampleBuffer does not contain a valid CVPixelBuffer");
-        return @[];
+        return nil;
     }
     return [self readCVPixelBuffer:pixelBuffer cropRect:cropRect error:error];
 }
@@ -263,12 +240,12 @@ static ZXIPixelROI resolvePixelROI(CGRect cropRect, int fullWidth, int fullHeigh
                                   error:(NSError *__autoreleasing _Nullable *)error {
     if (!image) {
         SetNSError(error, ZXIReaderError, "Invalid CIImage (nil)");
-        return @[];
+        return nil;
     }
-    CGImageRef cgImage = [self.ciContext createCGImage:image fromRect:image.extent];
+    CGImageRef cgImage = [sharedCIContext() createCGImage:image fromRect:image.extent];
     if (!cgImage) {
         SetNSError(error, ZXIReaderError, "Failed to create CGImage from CIImage");
-        return @[];
+        return nil;
     }
     auto results = [self readCGImage:cgImage cropRect:cropRect error:error];
     CGImageRelease(cgImage);
@@ -285,7 +262,7 @@ static ZXIPixelROI resolvePixelROI(CGRect cropRect, int fullWidth, int fullHeigh
                                   error:(NSError *__autoreleasing _Nullable *)error {
     if (!image) {
         SetNSError(error, ZXIReaderError, "Invalid CGImageRef (NULL)");
-        return @[];
+        return nil;
     }
     size_t fullCols = CGImageGetWidth(image);
     size_t fullRows = CGImageGetHeight(image);
@@ -339,7 +316,7 @@ static ZXIPixelROI resolvePixelROI(CGRect cropRect, int fullWidth, int fullHeigh
             ZXIPixelROI roi = resolvePixelROI(cropRect, imageView.width(), imageView.height());
             targetView = imageView.cropped(roi.left, roi.top, roi.width, roi.height);
         }
-        Barcodes results = ReadBarcodes(targetView, self.options.cppOpts);
+        Barcodes results = ReadBarcodes(targetView, _snapshotOpts);
         NSMutableArray* zxiResults = [NSMutableArray array];
         for (auto result: results) {
             // Issue #2: ZXing::Position (QuadrilateralI) has no isValid().
@@ -355,9 +332,10 @@ static ZXIPixelROI resolvePixelROI(CGRect cropRect, int fullWidth, int fullHeigh
                               format:ZXIFormatFromBarcodeFormat(result.format())
                                bytes:[[NSData alloc] initWithBytes:result.bytes().data() length:result.bytes().size()]
                             position:[[ZXIPosition alloc]initWithPosition: result.position()]
-                         orientation:result.orientation()
+                            rotation:result.rotation()
                              ecLevel:stringToNSString(result.ecLevel())
                  symbologyIdentifier:stringToNSString(result.symbologyIdentifier())
+                               extra:getExtra(result)
                         sequenceSize:result.sequenceSize()
                        sequenceIndex:result.sequenceIndex()
                           sequenceId:stringToNSString(result.sequenceId())

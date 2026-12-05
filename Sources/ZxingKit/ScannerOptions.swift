@@ -17,6 +17,9 @@ public struct ScannerOptions: Sendable {
     /// Also try detecting code in downscaled images (depends on `downscaleFactor`). Defaults to `true`.
     public var tryDownscale: Bool = true
 
+    /// Also try detecting code after denoising (morphological closing filter for 2D formats). Defaults to `false`.
+    public var tryDenoise: Bool = false
+
     /// Set to true if the input contains nothing but a single perfectly aligned barcode (generated images). Defaults to `false`.
     public var isPure: Bool = false
 

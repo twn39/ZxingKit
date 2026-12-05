@@ -72,10 +72,13 @@ ZXIFormat ZXIFormatFromBarcodeFormat(ZXing::BarcodeFormat format) {
         case ZXing::BarcodeFormat::None:
             return ZXIFormat::NONE;
         case ZXing::BarcodeFormat::Aztec:
+        case ZXing::BarcodeFormat::AztecCode:
+        case ZXing::BarcodeFormat::AztecRune:
             return ZXIFormat::AZTEC;
         case ZXing::BarcodeFormat::Codabar:
             return ZXIFormat::CODABAR;
         case ZXing::BarcodeFormat::Code39:
+        case ZXing::BarcodeFormat::Code39Std:
         case ZXing::BarcodeFormat::Code39Ext:
         case ZXing::BarcodeFormat::Code32:
         case ZXing::BarcodeFormat::PZN:
@@ -90,6 +93,7 @@ ZXIFormat ZXIFormatFromBarcodeFormat(ZXing::BarcodeFormat format) {
         case ZXing::BarcodeFormat::DataBarExp:
             return ZXIFormat::DATA_BAR_EXPANDED;
         case ZXing::BarcodeFormat::DataBarStk:
+        case ZXing::BarcodeFormat::DataBarStkOmni:
             return ZXIFormat::DATA_BAR_STACKED;
         case ZXing::BarcodeFormat::DataBarExpStk:
             return ZXIFormat::DATA_BAR_EXPANDED_STACKED;
@@ -106,16 +110,21 @@ ZXIFormat ZXIFormatFromBarcodeFormat(ZXing::BarcodeFormat format) {
         case ZXing::BarcodeFormat::EAN8:
             return ZXIFormat::EAN_8;
         case ZXing::BarcodeFormat::EAN13:
+        case ZXing::BarcodeFormat::ISBN:
             return ZXIFormat::EAN_13;
         case ZXing::BarcodeFormat::ITF:
+        case ZXing::BarcodeFormat::ITF14:
             return ZXIFormat::ITF;
         case ZXing::BarcodeFormat::MaxiCode:
             return ZXIFormat::MAXICODE;
         case ZXing::BarcodeFormat::PDF417:
+        case ZXing::BarcodeFormat::CompactPDF417:
             return ZXIFormat::PDF_417;
         case ZXing::BarcodeFormat::MicroPDF417:
             return ZXIFormat::MICRO_PDF_417;
         case ZXing::BarcodeFormat::QRCode:
+        case ZXing::BarcodeFormat::QRCodeModel1:
+        case ZXing::BarcodeFormat::QRCodeModel2:
             return ZXIFormat::QR_CODE;
         case ZXing::BarcodeFormat::UPCA:
             return ZXIFormat::UPC_A;
@@ -131,7 +140,7 @@ ZXIFormat ZXIFormatFromBarcodeFormat(ZXing::BarcodeFormat format) {
             return ZXIFormat::RMQR_CODE;
         case ZXing::BarcodeFormat::All:
             return ZXIFormat::ANY;
+        default:
+            return ZXIFormat::NONE;
     }
-    NSLog(@"ZXIWrapper: Received invalid BarcodeFormat, returning format: None");
-    return ZXIFormat::NONE;
 }

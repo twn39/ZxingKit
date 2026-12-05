@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import Synchronization
 import ZXingCpp
 
 #if canImport(CoreImage)
@@ -14,10 +15,49 @@ import CoreVideo
 import CoreMedia
 #endif
 
+/// Dedicated concurrent dispatch queue for CPU-bound C++ barcode processing so synchronous
+/// decoding and rendering never starve Swift's cooperative thread pool.
+enum ZxingProcessingQueue {
+    static let shared = DispatchQueue(
+        label: "com.zxingkit.processing",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    static func offload<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let isCancelled = Mutex(false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                shared.async {
+                    if isCancelled.withLock({ $0 }) {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    do {
+                        continuation.resume(returning: try work())
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            isCancelled.withLock { $0 = true }
+        }
+    }
+}
 
 /// A highly-optimized, thread-safe (`Sendable`) barcode scanner leveraging zxing-cpp.
 /// Reuses the underlying C++ decoding reader across scans for maximum throughput.
 public struct BarcodeScanner: Sendable {
+    /// Private box for non-Sendable CoreGraphics/CoreImage/CoreVideo/CoreMedia read-only handles
+    /// when crossing into the dedicated background processing queue on Swift 6.0+.
+    private struct ReadOnlyImageBox<Value>: @unchecked Sendable {
+        let value: Value
+    }
+
     /// The scanner configuration options.
     public let options: ScannerOptions
     private let reader: ZXIBarcodeReader
@@ -50,6 +90,7 @@ public struct BarcodeScanner: Sendable {
         zxiOptions.tryRotate = options.tryRotate
         zxiOptions.tryInvert = options.tryInvert
         zxiOptions.tryDownscale = options.tryDownscale
+        zxiOptions.tryDenoise = options.tryDenoise
         zxiOptions.isPure = options.isPure
         zxiOptions.binarizer = ZXIBinarizer(rawValue: options.binarizer.rawValue) ?? .localAverage
         zxiOptions.downscaleFactor = options.downscaleFactor
@@ -59,11 +100,20 @@ public struct BarcodeScanner: Sendable {
         zxiOptions.returnErrors = options.returnErrors
         zxiOptions.eanAddOnSymbol = ZXIEanAddOnSymbol(rawValue: options.eanAddOnSymbol.rawValue) ?? .ignore
         zxiOptions.textMode = ZXITextMode(rawValue: options.textMode.rawValue) ?? .HRI
-        // Issue #1: Previously missing options — now correctly bridged
         zxiOptions.tryCode39ExtendedMode = options.tryCode39ExtendedMode
         zxiOptions.validateCode39CheckSum = options.validateCode39CheckSum
         zxiOptions.validateITFCheckSum = options.validateITFCheckSum
         return ZXIBarcodeReader(options: zxiOptions)
+    }
+
+    private func mapResults(_ execute: () throws -> [ZXIResult]) throws -> [BarcodeResult] {
+        do {
+            return try execute().map { BarcodeResult(from: $0) }
+        } catch let error as ZxingError {
+            throw error
+        } catch {
+            throw ZxingError.scanningFailed(error.localizedDescription)
+        }
     }
 
     /// Scans a `CGImage` for barcodes.
@@ -71,10 +121,9 @@ public struct BarcodeScanner: Sendable {
     ///   - cgImage: The `CGImage` to scan.
     ///   - roi: Optional Region of Interest (ROI) bounding box (normalized `0.0...1.0` or pixel coordinates).
     /// - Returns: An array of detected ``BarcodeResult``.
-    /// - Throws: Scanning errors if decoding fails.
+    /// - Throws: ``ZxingError`` if decoding fails.
     public func read(cgImage: CGImage, roi: CGRect? = nil) throws -> [BarcodeResult] {
-        let results = try reader.read(cgImage, cropRect: roi ?? .zero)
-        return results.map { BarcodeResult(from: $0) }
+        try mapResults { try reader.read(cgImage, cropRect: roi ?? .zero) }
     }
 
     #if canImport(CoreImage)
@@ -83,10 +132,9 @@ public struct BarcodeScanner: Sendable {
     ///   - ciImage: The `CIImage` to scan.
     ///   - roi: Optional Region of Interest (ROI) rectangle.
     /// - Returns: An array of detected ``BarcodeResult``.
-    /// - Throws: Scanning errors if decoding fails.
+    /// - Throws: ``ZxingError`` if decoding fails.
     public func read(ciImage: CIImage, roi: CGRect? = nil) throws -> [BarcodeResult] {
-        let results = try reader.read(ciImage, cropRect: roi ?? .zero)
-        return results.map { BarcodeResult(from: $0) }
+        try mapResults { try reader.read(ciImage, cropRect: roi ?? .zero) }
     }
     #endif
 
@@ -96,10 +144,9 @@ public struct BarcodeScanner: Sendable {
     ///   - pixelBuffer: The `CVPixelBuffer` to scan.
     ///   - roi: Optional Region of Interest (ROI) rectangle.
     /// - Returns: An array of detected ``BarcodeResult``.
-    /// - Throws: Scanning errors if decoding fails.
+    /// - Throws: ``ZxingError`` if decoding fails.
     public func read(pixelBuffer: CVPixelBuffer, roi: CGRect? = nil) throws -> [BarcodeResult] {
-        let results = try reader.read(pixelBuffer, cropRect: roi ?? .zero)
-        return results.map { BarcodeResult(from: $0) }
+        try mapResults { try reader.read(pixelBuffer, cropRect: roi ?? .zero) }
     }
     #endif
 
@@ -109,77 +156,67 @@ public struct BarcodeScanner: Sendable {
     ///   - sampleBuffer: The `CMSampleBuffer` received from AVFoundation.
     ///   - roi: Optional Region of Interest (ROI) rectangle.
     /// - Returns: An array of detected ``BarcodeResult``.
-    /// - Throws: Scanning errors if decoding fails.
+    /// - Throws: ``ZxingError`` if decoding fails.
     public func read(sampleBuffer: CMSampleBuffer, roi: CGRect? = nil) throws -> [BarcodeResult] {
-        let results = try reader.read(sampleBuffer, cropRect: roi ?? .zero)
-        return results.map { BarcodeResult(from: $0) }
+        try mapResults { try reader.read(sampleBuffer, cropRect: roi ?? .zero) }
     }
     #endif
 
-    /// Asynchronously scans a `CGImage` for barcodes.
+    /// Asynchronously scans a `CGImage` for barcodes on a dedicated background processing queue.
     /// - Parameters:
     ///   - cgImage: The `CGImage` to scan.
     ///   - roi: Optional Region of Interest (ROI) rectangle.
     /// - Returns: An array of detected ``BarcodeResult``.
-    /// - Throws: Scanning errors if decoding fails.
+    /// - Throws: ``ZxingError`` or `CancellationError` if decoding fails or the task is cancelled.
     public func readAsync(cgImage: CGImage, roi: CGRect? = nil) async throws -> [BarcodeResult] {
-        // CGImage is thread-safe for reading; wrap in @unchecked Sendable struct for Swift 6.0 compatibility.
-        struct Wrapper: @unchecked Sendable { let value: CGImage }
-        let box = Wrapper(value: cgImage)
-        return try await Task.detached(priority: .userInitiated) {
+        let box = ReadOnlyImageBox(value: cgImage)
+        return try await ZxingProcessingQueue.offload {
             try self.read(cgImage: box.value, roi: roi)
-        }.value
+        }
     }
 
     #if canImport(CoreImage)
-    /// Asynchronously scans a `CIImage` for barcodes.
+    /// Asynchronously scans a `CIImage` for barcodes on a dedicated background processing queue.
     /// - Parameters:
     ///   - ciImage: The `CIImage` to scan.
     ///   - roi: Optional Region of Interest (ROI) rectangle.
     /// - Returns: An array of detected ``BarcodeResult``.
-    /// - Throws: Scanning errors if decoding fails.
+    /// - Throws: ``ZxingError`` or `CancellationError` if decoding fails or the task is cancelled.
     public func readAsync(ciImage: CIImage, roi: CGRect? = nil) async throws -> [BarcodeResult] {
-        // CIImage is thread-safe for reading; wrap in @unchecked Sendable struct for Swift 6.0 compatibility.
-        struct Wrapper: @unchecked Sendable { let value: CIImage }
-        let box = Wrapper(value: ciImage)
-        return try await Task.detached(priority: .userInitiated) {
+        let box = ReadOnlyImageBox(value: ciImage)
+        return try await ZxingProcessingQueue.offload {
             try self.read(ciImage: box.value, roi: roi)
-        }.value
+        }
     }
     #endif
 
     #if canImport(CoreVideo)
-    /// Asynchronously scans a `CVPixelBuffer` for barcodes.
+    /// Asynchronously scans a `CVPixelBuffer` for barcodes on a dedicated background processing queue.
     /// - Parameters:
     ///   - pixelBuffer: The `CVPixelBuffer` to scan.
     ///   - roi: Optional Region of Interest (ROI) rectangle.
     /// - Returns: An array of detected ``BarcodeResult``.
-    /// - Throws: Scanning errors if decoding fails.
+    /// - Throws: ``ZxingError`` or `CancellationError` if decoding fails or the task is cancelled.
     public func readAsync(pixelBuffer: CVPixelBuffer, roi: CGRect? = nil) async throws -> [BarcodeResult] {
-        // CVPixelBuffer is a CF/ObjC type without Sendable conformance in Swift 6 — wrap it.
-        struct Wrapper: @unchecked Sendable { let value: CVPixelBuffer }
-        let box = Wrapper(value: pixelBuffer)
-        return try await Task.detached(priority: .userInitiated) {
+        let box = ReadOnlyImageBox(value: pixelBuffer)
+        return try await ZxingProcessingQueue.offload {
             try self.read(pixelBuffer: box.value, roi: roi)
-        }.value
+        }
     }
     #endif
 
     #if canImport(CoreMedia)
-    /// Asynchronously scans a `CMSampleBuffer` for barcodes.
+    /// Asynchronously scans a `CMSampleBuffer` for barcodes on a dedicated background processing queue.
     /// - Parameters:
     ///   - sampleBuffer: The `CMSampleBuffer` to scan.
     ///   - roi: Optional Region of Interest (ROI) rectangle.
     /// - Returns: An array of detected ``BarcodeResult``.
-    /// - Throws: Scanning errors if decoding fails.
+    /// - Throws: ``ZxingError`` or `CancellationError` if decoding fails or the task is cancelled.
     public func readAsync(sampleBuffer: CMSampleBuffer, roi: CGRect? = nil) async throws -> [BarcodeResult] {
-        // CMSampleBuffer is a CF/ObjC type without Sendable conformance in Swift 6 — wrap it.
-        struct Wrapper: @unchecked Sendable { let value: CMSampleBuffer }
-        let box = Wrapper(value: sampleBuffer)
-        return try await Task.detached(priority: .userInitiated) {
+        let box = ReadOnlyImageBox(value: sampleBuffer)
+        return try await ZxingProcessingQueue.offload {
             try self.read(sampleBuffer: box.value, roi: roi)
-        }.value
+        }
     }
     #endif
 }
-

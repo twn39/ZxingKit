@@ -58,10 +58,14 @@ public struct BarcodeResult: Sendable, Equatable, Codable {
     public let position: Position?
     /// Rotation orientation angle in degrees (0, 90, 180, 270).
     public let orientation: Int
+    /// Alias for ``orientation``, matching `zxing-cpp` 3.2+ `Barcode::rotation()`.
+    public var rotation: Int { orientation }
     /// Error correction level string (e.g. "L", "M", "Q", "H").
     public let ecLevel: String
     /// GS1 Symbology Identifier prefix (e.g. "]Q1").
     public let symbologyIdentifier: String
+    /// Symbology-specific extra metadata returned by `zxing-cpp` (e.g. QR version, data mask, EC level).
+    public let extra: [String: String]
     /// Sequence size for Structured Append barcodes (-1 if not part of a sequence).
     public let sequenceSize: Int
     /// Sequence index for Structured Append barcodes (-1 if not part of a sequence).
@@ -91,9 +95,10 @@ public struct BarcodeResult: Sendable, Equatable, Codable {
             bottomLeft: CGPoint(x: CGFloat(pos.bottomLeft.x), y: CGFloat(pos.bottomLeft.y))
         ) : nil
 
-        self.orientation = zxiResult.orientation
+        self.orientation = zxiResult.rotation
         self.ecLevel = zxiResult.ecLevel
         self.symbologyIdentifier = zxiResult.symbologyIdentifier
+        self.extra = zxiResult.extra.mapValues { String(describing: $0) }
         self.sequenceSize = zxiResult.sequenceSize
         self.sequenceIndex = zxiResult.sequenceIndex
         self.sequenceId = zxiResult.sequenceId
