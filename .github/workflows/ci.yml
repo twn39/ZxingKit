@@ -16,10 +16,13 @@ jobs:
         include:
           - xcode: '16.0'
             swift: '6.0'
+            ios_sim: false # macos-15 runner does not preinstall the iOS 18.0 Simulator runtime for Xcode 16.0
           - xcode: '16.3'
             swift: '6.1'
+            ios_sim: true
           - xcode: '16.4'
             swift: '6.2'
+            ios_sim: true
 
     steps:
       - name: Checkout Code
@@ -52,6 +55,7 @@ jobs:
           swift test -c release
 
       - name: Build for iOS Simulator (UIKit Verification)
+        if: matrix.ios_sim
         run: |
           xcodebuild build -scheme ZxingKit -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
 
