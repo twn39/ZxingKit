@@ -161,13 +161,14 @@ struct BarcodeScannerTests {
 
         let decodedTexts = try await withThrowingTaskGroup(of: String?.self, returning: [String?].self) { group in
             for index in 0..<8 {
-                // Mix direct CGImage-backed CIImages (fast path) and transformed CIImages
-                // (exercising concurrent shared CIContext kCIFormatL8 rendering with non-aligned width).
-                let baseCI = CIImage(cgImage: cgImage)
-                let ciImage = index.isMultiple(of: 2)
-                    ? baseCI
-                    : baseCI.transformed(by: CGAffineTransform(translationX: 1, y: 1))
+                let useTransformed = !index.isMultiple(of: 2)
                 group.addTask {
+                    // Mix direct CGImage-backed CIImages (fast path) and transformed CIImages
+                    // (exercising concurrent shared CIContext kCIFormatL8 rendering with non-aligned width).
+                    let baseCI = CIImage(cgImage: cgImage)
+                    let ciImage = useTransformed
+                        ? baseCI.transformed(by: CGAffineTransform(translationX: 1, y: 1))
+                        : baseCI
                     let results = try await scanner.readAsync(ciImage: ciImage)
                     return results.first?.text
                 }
