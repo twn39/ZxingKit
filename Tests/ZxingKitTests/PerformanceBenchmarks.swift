@@ -2,7 +2,7 @@ import Testing
 import CoreGraphics
 @testable import ZxingKit
 
-@Suite("Performance Benchmarks")
+@Suite("Performance Benchmarks", .serialized)
 struct PerformanceBenchmarks {
 
     @Test("Repeated scanning object reuse performance")
@@ -46,7 +46,12 @@ struct PerformanceBenchmarks {
             #expect(results.count == 1)
         }
 
-        #expect(duration < .milliseconds(200), "1500x1500 High-Res scan should complete under 200ms, actual: \(duration)")
+        #if DEBUG
+        let maxDuration: Duration = .seconds(1.0)
+        #else
+        let maxDuration: Duration = .milliseconds(200)
+        #endif
+        #expect(duration < maxDuration, "1500x1500 High-Res scan should complete under \(maxDuration), actual: \(duration)")
     }
 
     @Test("Performance Benchmark: 100 Frame Video Stream Throughput")
