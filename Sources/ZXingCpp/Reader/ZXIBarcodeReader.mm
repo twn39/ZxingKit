@@ -263,10 +263,13 @@ static ZXIPixelFormatMapping mapCVPixelFormat(OSType pixelFormat) {
         return nil;
     }
 
-    // Zero-copy fast path: Apple guarantees CIImage.pixelBuffer is non-nil only when
-    // backed directly by an untransformed/uncropped CVPixelBuffer.
+    // Zero-copy fast paths: Apple guarantees CIImage.pixelBuffer / CIImage.CGImage are
+    // non-nil only when backed directly by an untransformed/uncropped buffer or CGImage.
     if (image.pixelBuffer != NULL) {
         return [self readCVPixelBuffer:image.pixelBuffer cropRect:cropRect error:error];
+    }
+    if (image.CGImage != NULL) {
+        return [self readCGImage:image.CGImage cropRect:cropRect error:error];
     }
 
     CGRect extent = image.extent;
@@ -283,7 +286,10 @@ static ZXIPixelFormatMapping mapCVPixelFormat(OSType pixelFormat) {
     }
 
     ZXIPixelROI roi = resolvePixelROI(cropRect, fullWidth, fullHeight);
-    size_t byteCount = static_cast<size_t>(roi.width) * static_cast<size_t>(roi.height);
+    // Align rowBytes to 64 bytes to satisfy Metal/CoreImage software renderer stride requirements
+    // for single-channel kCIFormatL8 bitmaps (e.g. widths not divisible by 4/16/64).
+    size_t rowBytes = (static_cast<size_t>(roi.width) + 63) & ~static_cast<size_t>(63);
+    size_t byteCount = rowBytes * static_cast<size_t>(roi.height);
     auto data = std::make_unique_for_overwrite<uint8_t[]>(byteCount);
 
     // Core Image bounds use bottom-left origin while render:toBitmap: writes rows top-to-bottom.
@@ -297,12 +303,13 @@ static ZXIPixelFormatMapping mapCVPixelFormat(OSType pixelFormat) {
 
     [sharedCIContext() render:image
                      toBitmap:data.get()
-                     rowBytes:roi.width
+                     rowBytes:static_cast<ptrdiff_t>(rowBytes)
                        bounds:renderBounds
                        format:kCIFormatL8
                    colorSpace:sharedGrayColorSpace()];
 
-    ImageView imageView(data.get(), roi.width, roi.height, ImageFormat::Lum);
+    ImageView imageView(data.get(), roi.width, roi.height, ImageFormat::Lum,
+                        static_cast<int>(rowBytes), 0);
     return [self readImageView:imageView cropRect:CGRectZero error:error];
 }
 

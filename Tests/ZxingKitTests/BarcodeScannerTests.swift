@@ -160,8 +160,13 @@ struct BarcodeScannerTests {
         let scanner = BarcodeScanner(formats: [.qrCode])
 
         let decodedTexts = try await withThrowingTaskGroup(of: String?.self, returning: [String?].self) { group in
-            for _ in 0..<8 {
-                let ciImage = CIImage(cgImage: cgImage)
+            for index in 0..<8 {
+                // Mix direct CGImage-backed CIImages (fast path) and transformed CIImages
+                // (exercising concurrent shared CIContext kCIFormatL8 rendering with non-aligned width).
+                let baseCI = CIImage(cgImage: cgImage)
+                let ciImage = index.isMultiple(of: 2)
+                    ? baseCI
+                    : baseCI.transformed(by: CGAffineTransform(translationX: 1, y: 1))
                 group.addTask {
                     let results = try await scanner.readAsync(ciImage: ciImage)
                     return results.first?.text
@@ -175,7 +180,10 @@ struct BarcodeScannerTests {
         }
 
         #expect(decodedTexts.count == 8)
-        #expect(decodedTexts.allSatisfy { $0 == textToEncode })
+        #expect(
+            decodedTexts.allSatisfy { $0 == textToEncode },
+            "Expected all concurrent CIImage scans to decode '\(textToEncode)', got: \(decodedTexts)"
+        )
     }
 
     @Test("Binary Data writing and CVPixelBuffer scanning")
@@ -245,7 +253,11 @@ struct BarcodeScannerTests {
         ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
         ctx.fill(CGRect(x: 0, y: 0, width: canvasSize, height: canvasSize))
         ctx.draw(qrImage, in: CGRect(x: 10, y: canvasSize - qrImage.height - 10, width: qrImage.width, height: qrImage.height))
+        // Apply a translation so cgImage == nil and extent.origin != .zero, ensuring the
+        // CIContext single-pass kCIFormatL8 ROI renderer is exercised rather than the CGImage fast path.
         let canvasCI = CIImage(cgImage: try #require(ctx.makeImage()))
+            .transformed(by: CGAffineTransform(translationX: 10, y: 20))
+        #expect(canvasCI.cgImage == nil)
         let scanner = BarcodeScanner(formats: [.qrCode])
 
         let fullResult = try #require(try scanner.read(ciImage: canvasCI).first)
