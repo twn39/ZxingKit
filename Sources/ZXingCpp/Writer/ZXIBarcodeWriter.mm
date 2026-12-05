@@ -14,6 +14,57 @@
 
 using namespace ZXing;
 
+static CGColorSpaceRef sharedWriterGrayColorSpace(void) {
+    static CGColorSpaceRef colorSpace = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2);
+        if (!colorSpace) {
+            colorSpace = CGColorSpaceCreateDeviceGray();
+        }
+    });
+    return colorSpace;
+}
+
+static CGImageRef createCGImageFromOwnedImage(Image &&img) {
+    int realWidth = img.width();
+    int realHeight = img.height();
+    int rowStride = img.rowStride();
+    size_t dataSize = static_cast<size_t>(rowStride) * static_cast<size_t>(realHeight);
+    if (realWidth <= 0 || realHeight <= 0 || dataSize == 0 || !img.data()) {
+        return NULL;
+    }
+
+    // Zero-copy ownership transfer: CGDataProvider releases the moved ZXing::Image.
+    auto *owned = new Image(std::move(img));
+    CGDataProviderRef provider = CGDataProviderCreateWithData(
+        owned,
+        owned->data(),
+        dataSize,
+        [](void *info, const void *, size_t) {
+            delete static_cast<Image *>(info);
+        }
+    );
+    if (!provider) {
+        delete owned;
+        return NULL;
+    }
+
+    CGImageRef cgImg = CGImageCreate(realWidth,
+                                     realHeight,
+                                     8,
+                                     8,
+                                     rowStride,
+                                     sharedWriterGrayColorSpace(),
+                                     kCGBitmapByteOrderDefault,
+                                     provider,
+                                     NULL,
+                                     NO,
+                                     kCGRenderingIntentDefault);
+    CGDataProviderRelease(provider);
+    return cgImg;
+}
+
 @interface ZXIBarcodeWriter () {
     ZXIFormat _format;
     int _width;
@@ -121,42 +172,7 @@ using namespace ZXing;
     }
 
     Image img = WriteBarcodeToImage(barcode, wOpts);
-    return [self imageToCGImage:img];
-}
-
--(CGImageRef)imageToCGImage:(const Image&)img {
-    int realWidth = img.width();
-    int realHeight = img.height();
-    size_t dataSize = static_cast<size_t>(img.rowStride() * realHeight);
-    if (realWidth <= 0 || realHeight <= 0 || dataSize == 0) {
-        return NULL;
-    }
-
-    void* buffer = malloc(dataSize);
-    if (!buffer) {
-        return NULL;
-    }
-    memcpy(buffer, img.data(), dataSize);
-
-    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceGray();
-    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, buffer, dataSize, [](void *info, const void *data, size_t size) {
-        free(const_cast<void*>(data));
-    });
-
-    CGImageRef cgImg = CGImageCreate(realWidth,
-                                     realHeight,
-                                     8,
-                                     8,
-                                     img.rowStride(),
-                                     colorSpace,
-                                     kCGBitmapByteOrderDefault,
-                                     provider,
-                                     NULL,
-                                     YES,
-                                     kCGRenderingIntentDefault);
-    CGDataProviderRelease(provider);
-    CGColorSpaceRelease(colorSpace);
-    return cgImg;
+    return createCGImageFromOwnedImage(std::move(img));
 }
 
 @end
