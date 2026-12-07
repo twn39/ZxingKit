@@ -19,7 +19,7 @@ jobs:
             ios_sim: false # macos-15 runner does not preinstall the iOS 18.0 Simulator runtime for Xcode 16.0
           - xcode: '16.3'
             swift: '6.1'
-            ios_sim: true
+            ios_sim: false # macos-15 runner does not preinstall the iOS 18.4 runtime for Xcode 16.3
           - xcode: '16.4'
             swift: '6.2'
             ios_sim: true
